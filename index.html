@@ -49,6 +49,11 @@ label{display:block;font-size:14px;color:var(--muted);margin-bottom:5px}
 .item{border-bottom:1px solid var(--line);padding:14px 0}.item:last-child{border:0}
 .row{display:flex;justify-content:space-between;gap:10px;align-items:center}
 .hidden{display:none!important}
+.chip{display:inline-flex;align-items:center;gap:4px;background:#2a3038;border:1px solid var(--line);border-radius:20px;padding:5px 6px 5px 12px;margin:0 6px 8px 0}
+.chip button{background:none;border:0;color:var(--muted);font-size:18px;line-height:1;padding:0 6px}
+.rr{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--line)}
+.rr .btn{padding:5px 10px}.day{margin-bottom:26px}.day:last-child{margin-bottom:0}
+.addrow{display:flex;gap:8px;margin-top:10px}
 #login{max-width:340px;margin:calc(10vh + env(safe-area-inset-top,0px)) auto 0;padding:0 16px}
 #msg,#loginMsg{min-height:22px;margin-top:10px;color:var(--bad)}#msg.ok{color:var(--accent)}
 canvas{width:100%;height:auto;max-height:300px}
@@ -90,6 +95,7 @@ canvas{width:100%;height:auto;max-height:300px}
     <button data-tab="log">Log workout</button>
     <button data-tab="history">History</button>
     <button data-tab="progress">Progress</button>
+    <button data-tab="exercises">Exercises</button>
   </nav>
 
   <section id="dash">
@@ -126,6 +132,21 @@ canvas{width:100%;height:auto;max-height:300px}
       <div id="pinfo" class="muted"></div>
     </div>
   </section>
+  <section id="exercises" class="hidden">
+    <div class="card">
+      <h2>My exercises</h2>
+      <p class="muted" style="margin-top:0">Only exercises in this list show up when you type a name while logging.</p>
+      <div id="libList"></div>
+      <div class="addrow"><input id="libAdd" placeholder="e.g. Chest press"><button class="btn" id="libBtn">Add</button></div>
+      <button class="btn alt hidden" id="libImport" style="margin-top:12px">Import exercises from my history</button>
+    </div>
+    <div class="card">
+      <h2>Workout days</h2>
+      <p class="muted" style="margin-top:0">These exercises load automatically when you start each workout.</p>
+      <div id="days"></div>
+      <div id="exStatus" class="muted" style="margin-top:12px"></div>
+    </div>
+  </section>
 </main>
 
 <datalist id="names"></datalist>
@@ -139,12 +160,7 @@ const SUPABASE_KEY = 'sb_publishable_619YsUk55xSMwh6OhPc5Cw_w2N1TNRX';
 /* ===== 2. YOUR TRAINING SETTINGS ===== */
 const REP_MAX = 12;   // when you hit this many reps on every top set, the app says "go heavier"
 const STEP = 2.5;     // kg added when you progress
-const TEMPLATES = {
-  'Push A': ['Bench press','Overhead press','Incline dumbbell press','Lateral raise','Triceps pushdown'],
-  'Pull A': ['Barbell row','Lat pulldown','Seated cable row','Face pull','Biceps curl'],
-  'Push B': ['Incline bench press','Dumbbell shoulder press','Cable fly','Lateral raise','Overhead triceps extension'],
-  'Pull B': ['Pull-up','One-arm dumbbell row','Straight-arm pulldown','Rear delt fly','Hammer curl']
-};
+// Your exercise list and workout days are saved in Supabase (Exercises tab).
 const ORDER = ['Push A','Pull A','Push B','Pull B'];
 
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
@@ -152,6 +168,7 @@ const $ = id => document.getElementById(id);
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const localDate = (d=new Date()) => new Date(d - d.getTimezoneOffset()*60000).toISOString().slice(0,10);
 let workouts = [];
+let library = [], routines = {}, uid = null;
 let currentId = null; // id of the workout being logged/edited (null = brand new)
 
 /* ---------- auth ---------- */
@@ -169,6 +186,10 @@ async function start(){
   const {data,error} = await sb.from('workouts').select('*').order('date',{ascending:false}).order('created_at',{ascending:false});
   if(error){ flash('Could not load workouts: '+error.message); }
   workouts = data || [];
+  const {data:{session}} = await sb.auth.getSession(); uid = session.user.id;
+  const st = await sb.from('settings').select('*').maybeSingle();
+  if(st.error) alert('Could not load your exercise settings: '+st.error.message+'\n\nHave you created the settings table in Supabase?');
+  library = (st.data && st.data.library) || []; routines = (st.data && st.data.routines) || {};
   $('date').value = localDate();
   $('today').textContent = new Date().toLocaleDateString(undefined,{weekday:'long',month:'long',day:'numeric'});
   setNext(); renderDash(); loadTemplate();
@@ -179,12 +200,13 @@ $('logout').onclick = logout;
 
 /* ---------- tabs ---------- */
 function showTab(t){
-  ['dash','log','history','progress'].forEach(id => $(id).classList.toggle('hidden', id!==t));
+  ['dash','log','history','progress','exercises'].forEach(id => $(id).classList.toggle('hidden', id!==t));
   document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.tab===t));
   $('dashboard').classList.toggle('hidden', t!=='dash');
   if(t==='dash') renderDash();
   if(t==='history') renderHistory();
   if(t==='progress') renderProgress();
+  if(t==='exercises') renderExercises();
 }
 document.querySelectorAll('nav button').forEach(b => b.onclick = () => showTab(b.dataset.tab));
 
@@ -197,10 +219,9 @@ function allNames(){ // one entry per exercise, whatever the day or capitalisati
   workouts.forEach(w => w.exercises.forEach(e => { const k=norm(e.name).toLowerCase(); if(k && !m.has(k)) m.set(k, norm(e.name)); }));
   return m;
 }
-function canon(name){ const n = norm(name); return allNames().get(n.toLowerCase()) || n; }
+function canon(name){ const n = norm(name), k = n.toLowerCase(); return library.find(x=>x.toLowerCase()===k) || allNames().get(k) || n; }
 function refreshNames(){
-  const set = new Set([...allNames().values(), ...Object.values(TEMPLATES).flat()]);
-  $('names').innerHTML = [...set].sort().map(n=>`<option value="${esc(n)}">`).join('');
+  $('names').innerHTML = [...library].sort().map(n=>`<option value="${esc(n)}">`).join('');
 }
 function lastSets(name){
   if(!norm(name)) return null;
@@ -222,10 +243,12 @@ function setNext(){ $('nextTitle').textContent = 'Next up: ' + nextType(); }
 
 /* ---------- log form ---------- */
 function loadTemplate(){
-  $('exList').innerHTML = '';
-  (TEMPLATES[$('type').value] || []).forEach(n => addExercise(n));
+  const t = $('type').value, list = routines[t] || [];
+  $('exList').innerHTML = list.length ? '' : `<p class="muted nohint">No exercises set for ${esc(t)} yet. Set them in the Exercises tab, or tap Add exercise below.</p>`;
+  list.forEach(n => addExercise(n));
 }
 function addExercise(name='', sets=null){
+  const nh = $('exList').querySelector('.nohint'); if(nh) nh.remove();
   const div = document.createElement('div'); div.className='ex';
   div.innerHTML = `<div class="exhead"><input class="exname" list="names" placeholder="Exercise name" value="${esc(name)}"><button class="btn del" type="button">Remove</button></div>
   <div class="hint"></div>
@@ -356,6 +379,60 @@ $('csv').onclick = () => {
   const csv=rows.map(r=>r.map(v=>'"'+String(v).replace(/"/g,'""')+'"').join(',')).join('\n');
   const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob([csv],{type:'text/csv'})); a.download='ironlog-backup.csv'; a.click(); URL.revokeObjectURL(a.href);
 };
+
+/* ---------- exercises tab ---------- */
+async function saveSettings(){
+  const st = $('exStatus'); st.textContent = 'Saving...';
+  const {error} = await sb.from('settings').upsert({user_id:uid, library, routines}, {onConflict:'user_id'});
+  st.textContent = error ? 'Save failed: '+error.message : 'Saved.';
+}
+const inLib = n => library.some(x => x.toLowerCase()===norm(n).toLowerCase());
+function addToLibrary(name){ const n = canon(name); if(n && !inLib(n)) library.push(n); return n; }
+function renderExercises(){
+  refreshNames();
+  $('libList').innerHTML = library.length
+    ? library.map((n,i)=>`<span class="chip">${esc(n)}<button data-i="${i}" aria-label="Remove ${esc(n)}">×</button></span>`).join('')
+    : '<p class="muted">Nothing here yet. Add the exercises you do.</p>';
+  $('libList').querySelectorAll('button').forEach(b => b.onclick = () => {
+    const n = library[b.dataset.i];
+    const used = ORDER.filter(t => (routines[t]||[]).some(x=>x===n));
+    if(used.length && !confirm(`"${n}" is in ${used.join(', ')}. Remove it from your list and those days?`)) return;
+    library = library.filter(x=>x!==n); ORDER.forEach(t => { if(routines[t]) routines[t] = routines[t].filter(x=>x!==n); });
+    saveSettings(); renderExercises();
+  });
+  $('libImport').classList.toggle('hidden', !workouts.length);
+  $('days').innerHTML = ORDER.map(t => {
+    const list = routines[t] || [];
+    return `<div class="day"><div class="row"><h2 style="margin:0">${t}</h2><button class="btn alt cp" data-t="${t}" style="padding:6px 10px">Copy from my last ${t}</button></div>
+    ${list.map((n,i)=>`<div class="rr"><span>${esc(n)}</span><span><button class="btn alt mv" data-t="${t}" data-i="${i}" data-d="-1" aria-label="Move up">↑</button> <button class="btn alt mv" data-t="${t}" data-i="${i}" data-d="1" aria-label="Move down">↓</button> <button class="btn del rm" data-t="${t}" data-i="${i}">Remove</button></span></div>`).join('') || '<p class="muted">No exercises set.</p>'}
+    <div class="addrow"><input list="names" class="addin" data-t="${t}" placeholder="Add an exercise"><button class="btn add" data-t="${t}">Add</button></div></div>`;
+  }).join('');
+  const days = $('days');
+  const addDay = t => {
+    const inp = days.querySelector(`.addin[data-t="${t}"]`), n = addToLibrary(inp.value); if(!n) return;
+    routines[t] = routines[t] || [];
+    if(!routines[t].includes(n)) routines[t].push(n);
+    saveSettings(); renderExercises();
+  };
+  days.querySelectorAll('.add').forEach(b => b.onclick = () => addDay(b.dataset.t));
+  days.querySelectorAll('.addin').forEach(i => i.addEventListener('keydown', e => e.key==='Enter' && addDay(i.dataset.t)));
+  days.querySelectorAll('.rm').forEach(b => b.onclick = () => { routines[b.dataset.t].splice(+b.dataset.i,1); saveSettings(); renderExercises(); });
+  days.querySelectorAll('.mv').forEach(b => b.onclick = () => {
+    const l = routines[b.dataset.t], i = +b.dataset.i, j = i + +b.dataset.d; if(j<0 || j>=l.length) return;
+    [l[i], l[j]] = [l[j], l[i]]; saveSettings(); renderExercises();
+  });
+  days.querySelectorAll('.cp').forEach(b => b.onclick = () => {
+    const t = b.dataset.t, w = workouts.find(x => x.type===t);
+    if(!w) return alert(`You haven't logged a ${t} workout yet.`);
+    if((routines[t]||[]).length && !confirm(`Replace the current ${t} list with the exercises from your last ${t} workout?`)) return;
+    routines[t] = []; w.exercises.forEach(e => { const n = addToLibrary(e.name); if(!routines[t].includes(n)) routines[t].push(n); });
+    saveSettings(); renderExercises();
+  });
+}
+function addFromInput(){ const n = addToLibrary($('libAdd').value); $('libAdd').value=''; if(n){ saveSettings(); renderExercises(); } }
+$('libBtn').onclick = addFromInput;
+$('libAdd').addEventListener('keydown', e => e.key==='Enter' && addFromInput());
+$('libImport').onclick = () => { [...allNames().values()].sort().forEach(addToLibrary); saveSettings(); renderExercises(); };
 
 /* ---------- boot ---------- */
 sb.auth.getSession().then(({data}) => data.session ? start() : $('login').classList.remove('hidden'));
